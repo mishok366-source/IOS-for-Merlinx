@@ -89,12 +89,12 @@ jobs:
             fi
           done
 
-      # 7-Zip must be 23+ to read APFS (the distro's p7zip is far too old), so take
+      # 7-Zip must be 24+ to read APFS (the distro's p7zip is far too old), so take
       # 7-Zip's own build and expose it as both 7zz and 7z (fetch.sh asks for either).
       - name: Install 7-Zip (APFS support)
         run: |
           set -euxo pipefail
-          curl -L --fail --retry 3 -o /tmp/7z.tar.xz https://www.7-zip.org/a/7z2409-linux-x64.tar.xz
+          curl -L --fail --retry 3 -o /tmp/7z.tar.xz https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz
           sudo tar -xJf /tmp/7z.tar.xz -C /usr/local/bin 7zz
           sudo ln -sf /usr/local/bin/7zz /usr/local/bin/7z
           7z i >/dev/null
