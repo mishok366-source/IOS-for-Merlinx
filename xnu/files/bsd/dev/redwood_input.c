@@ -239,6 +239,7 @@ redwood_input_init(void)
 	redwood_goodix_init();
 	redwood_tcm_init();
 	redwood_nvt_init();
+	redwood_fts_init();
 	redwood_buttons_init();
 	redwood_mtkkeys_init();
 	redwood_musb_init();

@@ -43,6 +43,7 @@ void redwood_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virti
 void redwood_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
 void redwood_tcm_init(void);            /* boot-arg touchscreen=2: the Infinix's OmniVision TD4160 */
 void redwood_nvt_init(void);            /* boot-arg touchscreen=3: the Redmi Note 9's Novatek NT36672A */
+void redwood_fts_init(void);            /* boot-arg touchscreen=4: the Redmi Note 9's FocalTech FT8719 */
 void redwood_mali_init(void);            /* boot-arg mali=1: the Infinix's Mali-G52 brought up */
 void redwood_mtkkeys_init(void);         /* boot-arg buttons=2: the Infinix's power and volume keys */
 void redwood_musb_init(void);            /* MT6768 MUSB peripheral (/dev/redwood-usb, Apple USBMux) */

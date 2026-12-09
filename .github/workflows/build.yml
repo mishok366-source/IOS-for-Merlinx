@@ -24,6 +24,20 @@ on:
         type: choice
         options: ["softpipe,panfrost", "softpipe"]
         default: "softpipe,panfrost"
+      touchscreen:
+        description: "Touch driver (3: Novatek NT36672A, 4: FocalTech FT8719)"
+        type: choice
+        options: ["4", "3"]
+        default: "4"
+      debug_return:
+        description: "Seconds until XNU hands control back to the loader (0: never)"
+        type: choice
+        options: ["0", "60", "120", "180"]
+        default: "0"
+      full:
+        description: "Also upload system.apfs parts (2.3 GB)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,6 +55,9 @@ jobs:
       CI: "1"
       BUILD_JOBS: ${{ inputs.jobs }}
       DRIVERS: ${{ inputs.drivers }}
+      TOUCHSCREEN: ${{ inputs.touchscreen }}
+      DEBUG_RETURN: ${{ inputs.debug_return }}
+      FULL_ARTIFACTS: ${{ inputs.full }}
 
     steps:
       - name: Show runner
@@ -192,8 +209,11 @@ jobs:
           test -s "$K"
           python3 xnuloader/mkpayload.py -o payload.bin \
             "kernel=$K" "loader=prebuilt/loader.efi" "ramdisk=userland/root.apfs"
-          bash mtkloader/build.sh -DXNU_CORES=8 -DXNU_VERBOSE=0 \
-            '-DXNU_EXTRA_ARGS="cpus=8 small_cores_after=0 buttons=2 mtk_cpufreq=3 a75_mhz=2000 a55_mhz=1800 mali=1 mali_mhz=1050 fbscale=2 fbfit=1 fb_filter=0 fb_threads=4 fb_flip=1 fb_beat=0 vblur=0 aks_keys=1 mtkbatt=1 connsys_step=17 connsys_bt=2 touchscreen=3 touch_poll_us=2000 mtkcam_skel=1 mtk_usb=1"'
+          ARGS="cpus=8 small_cores_after=0 buttons=2 mtk_cpufreq=3 a75_mhz=2000 a55_mhz=1800 mali=1 mali_mhz=1050 fbscale=2 fbfit=1 fb_filter=0 fb_threads=4 fb_flip=1 fb_beat=0 vblur=0 aks_keys=1 mtkbatt=1 connsys_step=17 connsys_bt=2 touchscreen=${TOUCHSCREEN} touch_poll_us=2000 mtkcam_skel=1 mtk_usb=1"
+          if [ "${DEBUG_RETURN}" != "0" ]; then
+            ARGS="$ARGS loader_return_after=${DEBUG_RETURN}"
+          fi
+          bash mtkloader/build.sh -DXNU_CORES=8 -DXNU_VERBOSE=0 "-DXNU_EXTRA_ARGS=\"$ARGS\""
           ls -la payload.bin mtkloader/mtkloader.bin
 
       - name: Collect artifacts
@@ -203,8 +223,10 @@ jobs:
           cp payload.bin dist/
           cp mtkloader/mtkloader.bin dist/
           cp userland/root.apfs dist/
-          # GitHub artifacts are zipped; 1 GiB parts avoid a single huge member
-          split -b 1024M -d -a 2 userland/system.apfs dist/system.apfs.part.
+          if [ "${FULL_ARTIFACTS}" = "true" ]; then
+            # GitHub artifacts are zipped; 1 GiB parts avoid a single huge member
+            split -b 1024M -d -a 2 userland/system.apfs dist/system.apfs.part.
+          fi
           ls -la dist
           (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
