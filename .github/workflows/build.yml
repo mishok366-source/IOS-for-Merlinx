@@ -39,7 +39,7 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
       CI: "1"
-      JOBS: ${{ inputs.jobs }}
+      BUILD_JOBS: ${{ inputs.jobs }}
       DRIVERS: ${{ inputs.drivers }}
 
     steps:
@@ -128,7 +128,7 @@ jobs:
           elif ! command -v ldid >/dev/null 2>&1; then
             if sudo apt-get install -y ldid; then :; else
               git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
-              make -C /tmp/ldid -j"$JOBS"
+              make -C /tmp/ldid -j"$BUILD_JOBS"
               sudo install -m755 /tmp/ldid/ldid /usr/local/bin/ldid
             fi
           fi
@@ -163,7 +163,7 @@ jobs:
       - name: Build XNU kernel
         run: |
           set -euxo pipefail
-          bash xnu-build.sh -j"$JOBS" -k
+          bash xnu-build.sh -j"$BUILD_JOBS" -k
           ls -la xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/
           df -h /
 
