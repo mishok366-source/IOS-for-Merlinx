@@ -151,7 +151,13 @@ jobs:
       - name: Build XNU host tools, SDK and dependencies
         run: |
           set -euxo pipefail
-          bash xnu-deps/setup.sh
+          if ! bash xnu-deps/setup.sh; then
+            echo "=== xnu-deps/setup.sh failed; logs ==="
+            for f in xnu-deps/exporthdrs.log xnu-deps/mig-build.log xnu-deps/tcsh-build.log; do
+              if [ -f "$f" ]; then echo "--- $f ---"; tail -n 200 "$f"; fi
+            done
+            exit 1
+          fi
           df -h /
 
       - name: Build XNU kernel
