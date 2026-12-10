@@ -43,9 +43,8 @@ static vm_offset_t toprgu_va;
  * hold, and only falls back to the reset if the PMIC has not cut power a second later.
  *
  * The wrapper at 0x1000d000 is the one redwood_mtkbatt.c, redwood_connsys.c and
- * redwood_mtkcam.c use; redwood_pwrap_lock() keeps them from interleaving with this.
+ * redwood_mtkcam.c use; redwood_pwrap_try_lock() keeps them from interleaving with this.
  */
-extern void redwood_pwrap_lock(void);
 extern void redwood_pwrap_unlock(void);
 extern int redwood_pwrap_try_lock(void);
 
