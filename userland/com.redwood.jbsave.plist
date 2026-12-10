@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.redwood.jbsave</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/var/jb/bin/sh</string>
+		<string>/var/jb/usr/local/bin/jb-save</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- every two minutes: what Sileo installed, and what it wrote in its own database, is on the
+	     data volume by then; apt's own hook saves right after a dpkg run as well -->
+	<key>StartInterval</key>
+	<integer>120</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardOutPath</key>
+	<string>/dev/null</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/null</string>
+</dict>
+</plist>

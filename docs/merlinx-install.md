@@ -143,7 +143,47 @@ bash tools/install-merlinx.sh --format-iosdata --boot boot-ios.img --reboot
 
 ---
 
-## 6. Troubleshooting & Logs
+## 6. Packages (Sileo) and `.ipa` files
+
+The userland image built by CI carries a rootless Procursus bootstrap with **Sileo** (in
+`/Applications`) and **ElleKit**, and the kernel's AMFI is a stub, so unsigned and decrypted
+applications run.
+
+**Packages persist.** The prefix (`/var/jb`, a link into `/private/preboot/jb-rw`) is a memory
+filesystem, so `/var/jb/usr/local/bin/jb-save` copies it onto `iosdata`
+(`/private/var/jb-store`) — after every `dpkg` run (apt hook) and every two minutes
+(`com.redwood.jbsave`) — and `init` lays that copy over the fresh graft at the next boot.
+Removing `/private/var/jb-store` (or its `.redwood-graft` marker) from TWRP makes the next boot
+start from the image's own prefix again.
+
+**Installing `.ipa` files** (decrypted ones only: App Store downloads are FairPlay-encrypted and
+cannot run without FairPlay/SEP, which this port does not have):
+
+```bash
+# in TWRP, with the phone's data volume mounted
+adb shell "mkdir -p /tmp/ios && mount -t ext2 /dev/block/by-name/iosdata /tmp/ios && mkdir -p /tmp/ios/ipa"
+adb push MyApp.ipa /tmp/ios/ipa/
+adb shell "umount /tmp/ios && sync"
+```
+
+After the reboot, `com.redwood.ipa` runs `/var/jb/usr/local/bin/ipa-install` every minute: the
+bundle is unpacked into `/var/jb/Applications`, registered with `uicache`, and the file is renamed
+`.installed`. What it did is in `/var/jb/var/log/ipa-install.log`. Files left in
+`/var/mobile/Downloads` or `/var/mobile/Media/Downloads` are taken as well.
+
+**Screen backlight.** With the boot argument `backlight=1` (the CI build sets it) the kernel
+probes the panel's backlight controller on I2C0 (LM3697 at `0x36` or KTD3137 at `0x37`, whichever
+the board has), and turns the light off when the display sleeps and on when it wakes
+(`kFBMethodRequestPowerChange`). `backlight=2` probes and logs but never turns the light off;
+`bl_level=1..255` is the brightness used when waking (default 255). `sysctl kern.redwood_backlight`
+(0 off, 1..255 on) changes it at run time, and every line it logs is prefixed `backlight:` in
+`pstore`.
+
+**Not available:** the App Store, Apple ID/iCloud, Siri and the other Apple online services. They
+need Apple's servers and FairPlay, an Apple ID with two-factor authentication, and — for Siri — a
+working microphone and audio input, none of which this port has.
+
+## 7. Troubleshooting & Logs
 
 - Boot into TWRP (`Vol+ + Power`) and pull kernel/bootloader logs from `pstore`:
   ```bash

@@ -72,6 +72,8 @@ redwood_core_mhz(int *cpu)
 
 extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
 extern "C" void redwood_keep(const char * format, ...) __printflike(1, 2);
+/* the panel's backlight (bsd/dev/redwood_backlight.c): on with the display, off when it sleeps */
+extern "C" void redwood_backlight_power(int on);
 
 /* IOConnectCallMethod selectors of the framebuffer user client (iOS 16.5) */
 enum {
@@ -1814,8 +1816,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
-	case kFBMethodRequestPowerChange:
 	case kFBMethodChangeFrameInfo:
+		return kIOReturnSuccess;
+
+	case kFBMethodRequestPowerChange:               /* in: 0 the display off, 1 on */
+		if (args->scalarInputCount >= 1) {
+			redwood_backlight_power(in[0] != 0);
+		}
 		return kIOReturnSuccess;
 
 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */

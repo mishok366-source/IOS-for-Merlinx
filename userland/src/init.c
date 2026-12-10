@@ -713,7 +713,10 @@ copy_tree(const char *from, const char *to, int *files)
 		return 0;
 	}
 	mode = st.st_mode & 07777;
-	if (mkdir(to, mode) != 0 || chown(to, 0, 0) != 0) {
+	if (mkdir(to, mode) != 0 && errno != 17 /* EEXIST, an earlier, interrupted graft */) {
+		return 0;
+	}
+	if (chown(to, 0, 0) != 0) {
 		return 0;
 	}
 	if ((fd = open(from, O_RDONLY | O_DIRECTORY, 0)) < 0) {
@@ -745,7 +748,7 @@ copy_tree(const char *from, const char *to, int *files)
 				ssize_t length = readlink(f, target, sizeof(target) - 1);
 
 				target[length > 0 ? length : 0] = 0;
-				ok = length > 0 && symlink(target, t) == 0;
+				ok = length > 0 && (symlink(target, t) == 0 || errno == 17 /* EEXIST */);
 				(*files)++;
 			} else {
 				ok = copy_file(f, t, st.st_mode & 07777, 0, 0);
@@ -763,6 +766,77 @@ copy_tree(const char *from, const char *to, int *files)
 /* The parts of the prefix that are written over, not just added to, and so are copied for real. */
 static const char *const graft_copy[] = { "Library", "etc", "var", "tmp" };
 
+/*
+ * The saved prefix laid over a fresh graft: the copy's files replace what the graft put in the same
+ * place -- a link into the read-only image, mostly -- and its links are made again. The copy is what
+ * tools/jb-save.sh took of the prefix at the last boot (or after the last install), so whatever dpkg
+ * wrote into it, and Sileo's own database, are back where their programs look for them. Directories
+ * are the graft's; nothing that exists only in the graft is taken away.
+ */
+static int
+restore_tree(const char *from, const char *to, int *files)
+{
+	char buf[4096], f[512], t[512], target[512];
+	struct stat st, existing;
+	off_t position = 0;
+	ssize_t n;
+	int ok = 1, fd;
+
+	if (lstat(from, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
+		return 0;
+	}
+	if (mkdir(to, st.st_mode & 07777) != 0 && errno != 17 /* EEXIST, the graft made it */) {
+		return 0;
+	}
+	if ((fd = open(from, O_RDONLY | O_DIRECTORY, 0)) < 0) {
+		return 0;
+	}
+	while (ok && (n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; ok && at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+			const char *name = ((struct dirent *)(buf + at))->d_name;
+
+			if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+				continue;
+			}
+			if (strlen(from) + strlen(name) + 2 > sizeof(f) || strlen(to) + strlen(name) + 2 > sizeof(t)) {
+				printf("  %s/%s: the path is too long\n", from, name);
+				ok = 0;
+				break;
+			}
+			strcpy(f, from);
+			strcpy(f + strlen(f), "/");
+			strcpy(f + strlen(f), name);
+			strcpy(t, to);
+			strcpy(t + strlen(t), "/");
+			strcpy(t + strlen(t), name);
+			if (lstat(f, &st) != 0) {
+				ok = 0;
+			} else if ((st.st_mode & S_IFMT) == S_IFDIR) {
+				ok = restore_tree(f, t, files);
+			} else if ((st.st_mode & S_IFMT) == S_IFLNK) {
+				ssize_t length = readlink(f, target, sizeof(target) - 1);
+
+				target[length > 0 ? length : 0] = 0;
+				(void)unlink(t);
+				ok = length > 0 && symlink(target, t) == 0;
+				(*files)++;
+			} else {
+				/* a link into the image would be written through, so it is replaced */
+				if (lstat(t, &existing) == 0 && (existing.st_mode & S_IFMT) != S_IFDIR) {
+					(void)unlink(t);
+				}
+				ok = copy_file(f, t, st.st_mode & 07777, st.st_uid, st.st_gid);
+				(*files)++;
+			}
+			if (!ok) {
+				printf("  %s: %s\n", f, strerror(errno));
+			}
+		}
+	}
+	close(fd);
+	return ok;
+}
+
 static int
 graft_tree(const char *from, const char *to, int top, int *made, int *linked)
 {
@@ -777,7 +851,10 @@ graft_tree(const char *from, const char *to, int top, int *made, int *linked)
 		return 0;
 	}
 	mode = st.st_mode & 07777;
-	if (mkdir(to, mode) != 0 || chown(to, 0, 0) != 0) {
+	if (mkdir(to, mode) != 0 && errno != 17 /* EEXIST, an earlier, interrupted graft */) {
+		return 0;
+	}
+	if (chown(to, 0, 0) != 0) {
 		return 0;
 	}
 	(*made)++;
@@ -926,7 +1003,7 @@ mount_writable(void)
 
 	/*
 	 * and the package manager's prefix, when the image was built with one (tools/mk-jb.sh): /jb of
-	 * the system image in RAM, or, with the iOS volume on the flash as the root, /private/preboot/jb
+	 * the system image, or, with the iOS volume on the flash as the root, /private/preboot/jb
 	 * -- the boot volume, where a rootless jailbreak on an iPhone keeps its Procursus too
 	 * (/var/jb leads into /private/preboot there)
 	 */
@@ -934,24 +1011,54 @@ mount_writable(void)
 	    stat("/private/preboot/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR ? "/private/preboot/jb" : NULL;
 	if (ok && jb != NULL) {
 		const char *to = "/private/var/jb";
-		int dirs = 0, entries = 0, grafted, users = 0;
+		const char *store = "/private/var/jb-store";
+		int dirs = 0, entries = 0, grafted, users = 0, restored = 0;
 
 		/*
-		 * With the root on the flash, the prefix's writable copy goes into a memory filesystem of its own
-		 * on the boot volume's jb-rw, as procursus, and /var/jb is a link to it: where /var/jb leads on
-		 * an iPhone with a rootless jailbreak, into /private/preboot. LaunchServices registers an
-		 * application from there, and from /private/var not at all -- everything a package put in
-		 * /var/jb/Applications was "Unable to register", with nothing on the files even looked at.
+		 * The prefix's writable copy goes into a memory filesystem of its own on the boot volume's
+		 * jb-rw, as procursus, and /var/jb is a link to it: where /var/jb leads on an iPhone with a
+		 * rootless jailbreak, into /private/preboot. LaunchServices registers an application from
+		 * there, and from /private/var not at all -- everything a package put in /var/jb/Applications
+		 * was "Unable to register", with nothing on the files even looked at -- so the copy is placed
+		 * there even when the prefix itself came from the system image's /jb.
+		 *
+		 * What is installed into the prefix -- Sileo's packages, tweaks, applications -- has to outlive
+		 * the boot, and jb-rw is part of the payload: tools/jb-save.sh copies the prefix onto the data
+		 * volume (/private/var/jb-store, ext2 on the phone) after every dpkg run and every two minutes,
+		 * and here the copy is laid over the fresh graft at the next boot. Its real files overwrite the
+		 * graft's links, so an installed package's files, Sileo's database and the applications'
+		 * bundles are where they were. .redwood-graft in it says that a complete copy is there; without
+		 * it (a save cut short) the prefix is only the graft.
 		 */
-		if (strcmp(jb, "/private/preboot/jb") == 0 && stat("/private/preboot/jb-rw", &st) == 0) {
-			if (mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0 &&
-			    symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0) {
+		if (stat("/private/preboot/jb-rw", &st) == 0) {
+			int mounted = mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0;
+			int linked;
+
+			/*
+			 * An earlier boot's graft may have left a real /private/var/jb on the data volume
+			 * (the place it went before the link): the name is taken by a link now, and the old
+			 * tree is kept aside under another name rather than deleted.
+			 */
+			if (lstat("/private/var/jb", &st) == 0 && (st.st_mode & S_IFMT) != S_IFLNK) {
+				(void)rename("/private/var/jb", "/private/var/jb-old");
+			}
+			linked = symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0 ||
+			    (lstat("/private/var/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK);
+
+			if (mounted && linked) {
 				to = "/private/preboot/jb-rw/procursus";
 			} else {
 				printf("  the prefix on /private/preboot/jb-rw: %s\n", strerror(errno));
 			}
 		}
 		grafted = graft_tree(jb, to, 1, &dirs, &entries);
+		if (grafted && stat("/private/var/jb-store/.redwood-graft", &st) == 0) {
+			if (restore_tree(store, to, &restored)) {
+				printf("  %d files and links laid over it from %s\n", restored, store);
+			} else if (restored == 0) {
+				printf("  the prefix's store %s: %s\n", store, strerror(errno));
+			}
+		}
 
 		/*
 		 * All of it belongs to root, as it does on a phone, but for the user's corner of it: an

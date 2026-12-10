@@ -65,11 +65,12 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 index 44274016a4cf..bf222453c32f 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -109,6 +109,53 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -109,6 +109,54 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c optional monotonic
 +bsd/dev/redwood_input.c		standard
++bsd/dev/redwood_backlight.c	standard
 +bsd/dev/redwood_musb.c		standard
 +bsd/dev/redwood_virtio_input.c	standard
 +bsd/dev/redwood_goodix.c	standard
@@ -339,11 +340,12 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index 4df41ba1f61b..4d91a3cdc6ea 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -147,6 +147,14 @@
+@@ -147,6 +147,15 @@
  #include <net/if_ether.h>               /* for ether_family_init() */
  #include <net/if_gif.h>                 /* for gif_init() */
  #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
 +#include <sys/redwood_input.h>
++#include <sys/redwood_backlight.h>
 +#include <sys/redwood_audio.h>
 +#include <sys/redwood_emmc.h>
 +#include <sys/redwood_virtio_blk.h>
@@ -363,11 +365,12 @@ index 4df41ba1f61b..4d91a3cdc6ea 100644
  
  #if DEBUG_BSDINIT
  #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
-@@ -976,6 +984,15 @@ bsd_init(void)
+@@ -976,6 +984,16 @@ bsd_init(void)
  
  		bsd_init_kprintf("calling devfs_kernel_mount\n");
  		devfs_kernel_mount(mounthere);
 +		redwood_input_init();           /* /dev/redwood-touch */
++		redwood_backlight_init();       /* the panel's backlight (bsd/dev/redwood_backlight.c) */
 +		redwood_audio_init();           /* /dev/redwood-audio */
 +		redwood_emmc_devfs();           /* /dev/emmc0, the X6826B's system image (emmc_root=1) */
 +		redwood_virtio_blk_init();      /* /dev/rvblk0, a disk image of the host (QEMU) */

@@ -108,7 +108,7 @@ ln -s /var/jb/usr/lib/TweakInject "$OUT/root/var/jb/Library/MobileSubstrate/Dyna
 # port can be worked on. Nothing starts it -- a scenario does (userland/rc.jobs.ssh) -- and the
 # key that lets anyone in is not in the repository. dropbear would have been smaller, but its
 # package here depends on libtomcrypt1 and libtommath1, which are in no suite of this repository.
-PREINSTALL=${PREINSTALL-"debianutils launchctl preferenceloader openssh-server openssh-client openssh-sftp-server libssl3 libmd0"}
+PREINSTALL=${PREINSTALL-"debianutils launchctl preferenceloader openssh-server openssh-client openssh-sftp-server libssl3 libmd0 unzip rsync libzstd1 liblz4-1 libxxhash0 libpopt0 liblzma5"}
 if [ -n "$PREINSTALL" ]; then
 	get "$MIRROR/dists/iphoneos-arm64-rootless/$SUITE/main/binary-iphoneos-arm64/Packages" Packages
 	MIRROR="$MIRROR" python3 "$ROOT/tools/jb-preinstall.py" "$OUT/root" "$OUT/debs/Packages" "$OUT/debs" $PREINSTALL
@@ -138,6 +138,21 @@ mkdir -p "$OUT/root/var/jb/etc/apt/apt.conf.d"
 cat > "$OUT/root/var/jb/etc/apt/apt.conf.d/10redwood.conf" <<'EOF'
 Acquire::https::CaInfo "/var/jb/etc/ssl/certs/cacert.pem";
 EOF
+
+# Everything installed into the prefix is kept on the data volume by jb-save (tools/jb-save.sh):
+# after every dpkg run (Sileo's installs, and no apt upgrade left behind), and the job
+# com.redwood.jbsave runs it every two minutes; init lays the copy over the fresh graft at boot.
+# Without it Sileo's own database and every package it put in /var/jb would be gone at a reboot.
+cat > "$OUT/root/var/jb/etc/apt/apt.conf.d/99redwood-save.conf" <<'EOF'
+DPkg::Post-Invoke {"/var/jb/usr/local/bin/jb-save";};
+EOF
+
+# ... and the two programs themselves: the save, and the installer for .ipa files left in the
+# phone's Downloads (decrypted ones: App Store's own are FairPlay-encrypted and cannot run here).
+mkdir -p "$OUT/root/var/jb/usr/local/bin"
+cp "$ROOT/tools/jb-save.sh" "$OUT/root/var/jb/usr/local/bin/jb-save"
+cp "$ROOT/tools/ipa-install.sh" "$OUT/root/var/jb/usr/local/bin/ipa-install"
+chmod 755 "$OUT/root/var/jb/usr/local/bin/jb-save" "$OUT/root/var/jb/usr/local/bin/ipa-install"
 
 # Three packages of the bootstrap have no meaning on this port and only break apt: libkrw0 and
 # libdimentio0 read and write the kernel of a jailbroken phone through a plug-in that a jailbreak

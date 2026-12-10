@@ -1,4 +1,9 @@
 # Commands run by the launchd job com.redwood.demo (see com.redwood.demo.plist).
+# The package manager (Sileo, in the system image's /Applications; tools/mk-jb.sh built its prefix):
+# what the bootstrap wants once per boot -- the "firmware" package, the prefix's applications
+# registered, pwd.db. .ipa files are not installed here: com.redwood.ipa runs
+# /var/jb/usr/local/bin/ipa-install every minute (tools/ipa-install.sh; decrypted .ipa only).
+/var/jb/bin/sh /var/jb/prep.sh
 /redwood/bin/net_test name &
 /redwood/bin/hello_dyn started by launchd
 /redwood/bin/svc_test
