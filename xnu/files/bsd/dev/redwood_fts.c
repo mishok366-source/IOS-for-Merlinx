@@ -23,7 +23,7 @@
  *   Max touches: 10
  *
  * The protocol is the application mode one of the vendor's FT8719P driver
- * (focaltech_spi.c, focaltech_core.c, focaltech_common.h): SPI mode 0, chip select low
+ * (focaltech_spi.c, focaltech_core.c, focaltech_common.h): SPI mode 1, chip select low
  * for a whole packet, a pause of 30 us after the packet's first byte and of 150 us after
  * the packet with chip select high.
  *
@@ -167,7 +167,11 @@ set_pin_mode(unsigned pin, unsigned mode)
 	}
 }
 
-/* SPI mode 0 (CPOL=0, CPHA=0) by hand: the interface the vendor's driver drives at 8 MHz. */
+/*
+ * SPI mode 1 (CPOL=0, CPHA=1) by hand: the interface the vendor's driver sets
+ * (focaltech_core.c: spi->mode = SPI_MODE_1). Data changes on the rising edge and is
+ * sampled on the falling one, so each bit is: drive MOSI, raise CLK, lower CLK, read MI.
+ */
 static void
 fts_transfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 {
@@ -183,14 +187,15 @@ fts_transfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 			mo_set((out >> bit) & 1);
 			pin_settle();
 
-			if (mi_get()) {
-				in |= (1u << bit);
-			}
-
 			clk_set(true);
 			pin_settle();
 
 			clk_set(false);
+			pin_settle();
+
+			if (mi_get()) {
+				in |= (1u << bit);
+			}
 			pin_settle();
 		}
 		if (rx) {
@@ -319,6 +324,9 @@ fts_write_reg(uint8_t reg, uint8_t value)
 }
 
 /* A bare data packet is the panel's current report; no command and no status wait. */
+static uint8_t last_rx[8];
+static bool first_report_logged;
+
 static bool
 fts_read_report(uint8_t *report)
 {
@@ -329,11 +337,17 @@ fts_read_report(uint8_t *report)
 	memset(rx, 0, sizeof(rx));
 	tx[0] = 0x3F;
 	fts_transfer(tx, rx, 4 + REPORT_BYTES + 2);
+	memcpy(last_rx, &rx[4], sizeof(last_rx));
 
 	uint16_t crc = (uint16_t)rx[4 + REPORT_BYTES] |
 	    ((uint16_t)rx[4 + REPORT_BYTES + 1] << 8);
 	if (fts_crc16(&rx[4], REPORT_BYTES) != crc) {
 		return false;
+	}
+	if (!first_report_logged) {
+		first_report_logged = true;
+		redwood_tl("fts: first report %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    rx[4], rx[5], rx[6], rx[7], rx[8], rx[9], rx[10], rx[11]);
 	}
 	memcpy(report, &rx[4], REPORT_BYTES);
 	return true;
@@ -583,7 +597,9 @@ fts_thread(__unused void *parameter, __unused wait_result_t result)
 			 */
 		} else if (++bad >= 25 && !any_down && resets < 8) {
 			printf("fts: %u bad reads, resetting the controller\n", bad);
-			redwood_tl("fts: %u bad reads, resetting the controller\n", bad);
+			redwood_tl("fts: %u bad reads (last %02x %02x %02x %02x %02x %02x %02x %02x), resetting\n",
+			    bad, last_rx[0], last_rx[1], last_rx[2], last_rx[3],
+			    last_rx[4], last_rx[5], last_rx[6], last_rx[7]);
 			fts_release_all();
 			fts_reset();
 			ready = fts_probe();
