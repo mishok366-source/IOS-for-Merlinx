@@ -24,6 +24,7 @@
 #include "mtkdbg.h"
 #include "msdc.h"
 #include "mtkspi.h"
+#include "mtkpwrap.h"
 #include "tcm.h"
 #include "../xnuloader/identity.h"
 
@@ -3229,7 +3230,6 @@ static int boot_choice(void)
 }
 
 #if GPU_PROBE
-#include "mtkpwrap.h"
 #include "mtkmali.h"
 
 static const char gpu_probe_flag[] = "DARWIN-REDWOOD:GPU-PROBE";
@@ -3566,6 +3566,46 @@ rails_off:
 }
 #endif /* GPU_PROBE */
 
+/*
+ * Switch on VLDO28, the rail the panel's device tree gives the touch controller. Android's
+ * touch driver asks for it as "vtouch-supply"; nothing on this path does until XNU's own
+ * driver -- which only gets the wrapper if the kernel can reach it. Doing it here as well
+ * means the chip is powered even if the kernel's PMIC access comes up short, and the
+ * read-back on the screen says which happened.
+ */
+static void
+vldo28_on(void)
+{
+	uint16_t hwcid = 0, ana = 0, con = 0, ana_now = 0, con_now = 0;
+
+	if (!pwrap_read(MT6358_HWCID, &hwcid)) {
+		out("VLDO28: the PMIC wrapper does not answer\n");
+		return;
+	}
+	if (!pwrap_read(MT6358_VLDO28_ANA_CON0, &ana) ||
+	    !pwrap_read(MT6358_LDO_VLDO28_CON0, &con)) {
+		out("VLDO28: no answer reading its registers\n");
+		return;
+	}
+	pwrap_write(MT6358_VLDO28_ANA_CON0,
+	    (uint16_t)((ana & ~(3u << 8)) | (VLDO28_VOSEL_3000MV << 8)));
+	pwrap_write(MT6358_LDO_VLDO28_CON0, (uint16_t)(con | 1u));
+	dbg_delay_ms(2);
+	pwrap_read(MT6358_VLDO28_ANA_CON0, &ana_now);
+	pwrap_read(MT6358_LDO_VLDO28_CON0, &con_now);
+	out("VLDO28: PMIC ");
+	out_hex(hwcid);
+	out(", ana ");
+	out_hex(ana);
+	out(" -> ");
+	out_hex(ana_now);
+	out(", con ");
+	out_hex(con);
+	out(" -> ");
+	out_hex(con_now);
+	out((con_now & 1u) ? ": on\n" : ": STILL OFF\n");
+}
+
 void mtkloader_main(uint64_t dtb)
 {
 	uint32_t mark = marker_get();
@@ -3628,5 +3668,6 @@ void mtkloader_main(uint64_t dtb)
 	out_hex(dtb);
 	out("\n");
 	connsys_dt_report(dtb);         /* Wi-Fi step 1: what Android's tree says of CONNSYS (mtkconnsys.h) */
+	vldo28_on();
 	run_xnu();
 }

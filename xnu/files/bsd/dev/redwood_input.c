@@ -59,6 +59,11 @@ extern int redwood_pwrap_try_lock(void);
 #define MT6358_PPCCTL0      0x0a08
 #define MT6358_PWRHOLD      1u
 
+#define MT6358_HWCID            0x0008
+#define MT6358_LDO_VLDO28_CON0  0x1d32      /* bit 0: the rail on */
+#define MT6358_VLDO28_ANA_CON0  0x1e3c      /* bits 9..8: the voltage selector */
+#define VLDO28_VOSEL_3000MV     3u
+
 static vm_offset_t pwrap_va;
 
 static bool
@@ -98,17 +103,25 @@ pwrap_write(uint32_t reg, uint16_t value)
 	return pwrap_wait(PWRAP_FSM_IDLE);
 }
 
-/* Clear the power hold. If it takes, the phone is off before this returns. */
+void redwood_tl(const char *format, ...) __printflike(1, 2);
+
+/*
+ * Clear the power hold. If it takes, the phone is off before this returns. The register is
+ * read back: a wrapper that does not answer, or a write that does not land, is exactly what
+ * leaves the panel lit after a shutdown, so the attempt is repeated and the outcome goes into
+ * the loader's log -- which survives any reset that does not take the PMIC down.
+ */
 static void
 mt6358_power_off(void)
 {
-	uint16_t hold = 0;
-	bool locked;
+	uint16_t hold = 0, after = 0xffff;
+	bool locked, done = false;
 
 	if (pwrap_va == 0) {
 		pwrap_va = ml_io_map(MTK_PWRAP_PHYS, 0x1000);
 	}
 	if (pwrap_va == 0) {
+		redwood_tl("halt: cannot map the PMIC wrapper\n");
 		return;
 	}
 	/*
@@ -116,32 +129,60 @@ mt6358_power_off(void)
 	 * thread that is not going to run again. A lost race here only costs one fallback reset.
 	 */
 	locked = redwood_pwrap_try_lock() != 0;
-	if (pwrap_read(MT6358_PPCCTL0, &hold)) {
-		pwrap_write(MT6358_PPCCTL0, (uint16_t)(hold & ~MT6358_PWRHOLD));
-	} else {
-		pwrap_write(MT6358_PPCCTL0, 0);
+	if (!locked) {
+		redwood_tl("halt: the PMIC wrapper is busy, writing PPCCTL0 without the lock\n");
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		if (pwrap_read(MT6358_PPCCTL0, &hold)) {
+			if (!pwrap_write(MT6358_PPCCTL0, (uint16_t)(hold & ~MT6358_PWRHOLD))) {
+				redwood_tl("halt: PPCCTL0 0x%04x -> write would not go through (try %u)\n",
+				    hold, i + 1);
+			}
+		} else {
+			redwood_tl("halt: no answer reading PPCCTL0 (try %u), writing zero\n", i + 1);
+			pwrap_write(MT6358_PPCCTL0, 0);
+		}
+		__asm__ volatile("dsb sy");
+		if (pwrap_read(MT6358_PPCCTL0, &after) && (after & MT6358_PWRHOLD) == 0) {
+			redwood_tl("halt: PWRHOLD cleared (PPCCTL0 0x%04x -> 0x%04x)\n", hold, after);
+			done = true;
+			break;
+		}
+		redwood_tl("halt: PWRHOLD still set (PPCCTL0 reads 0x%04x, try %u)\n", after, i + 1);
+		delay(5000);
 	}
 	if (locked) {
 		redwood_pwrap_unlock();
 	}
 	__asm__ volatile("dsb sy");
+	if (!done) {
+		redwood_tl("halt: the PMIC did not take the power hold down\n");
+	}
 }
 
+/*
+ * The halt and restart hook. IOPlatformExpert::haltRestart has already turned kPEUPSDelayHaltCPU
+ * into kPEHaltCPU and never calls this with kPEPanicSync, so what arrives is a halt (0), a
+ * restart (1) or a panic restart (4). Only a halt is a power-off: the others reset the SoC, as
+ * they should. 0x...SWRST is the fallback when the PMIC has not cut the power a second later.
+ */
 static int
 mtk_halt_restart(unsigned int type)
 {
-	bool known = type == 0 /* kPEHaltCPU */ || type == 1 /* kPERestartCPU */ ||
-	    type == 5 /* kPEPanicRestartCPU */;
-
-	if (!known) {
-		return -1;
-	}
-	if (type == 0) {
+	switch (type) {
+	case 0:                 /* kPEHaltCPU */
+	case 3:                 /* kPEUPSDelayHaltCPU (never reaches the hook, but a halt) */
 		mt6358_power_off();
 		/* The PMIC cuts within milliseconds; give it a second before resetting instead. */
 		for (unsigned i = 0; i < 1000; i++) {
 			delay(1000);
 		}
+		break;
+	case 1:                 /* kPERestartCPU */
+	case 4:                 /* kPEPanicRestartCPU */
+		break;
+	default:
+		return -1;
 	}
 	if (toprgu_va != 0) {
 		*(volatile uint32_t *)(toprgu_va + MTK_TOPRGU_SWRST) = MTK_TOPRGU_SWRST_KEY;
@@ -388,4 +429,51 @@ int
 redwood_pwrap_try_lock(void)
 {
 	return lck_mtx_try_lock(&redwood_pwrap_mtx);
+}
+
+/*
+ * The touch controller's own rail. The panel's device tree gives the FocalTech node a
+ * "vtouch-supply" of mt_pmic_vldo28_ldo_reg (out/dtbo.img, fragment@64), so without VLDO28
+ * the chip has no power and nothing on its bus answers, whatever the pins do. Its voltage
+ * comes from vldo28_voltages[] in Linux's drivers/regulator/mt6358-regulator.c --
+ * {0, 2800000, 0, 3000000} -- so selector 3 is the 3.0 V the vendor driver asks for, in bits
+ * 9..8 of VLDO28_ANA_CON0, and bit 0 of its CON0 switches it.
+ *
+ * Called before the first reset; the read-back says what the wrapper and the PMIC actually did.
+ */
+int
+redwood_vldo28_enable(void)
+{
+	uint16_t hwcid = 0, ana_was = 0, con_was = 0, ana_now = 0, con_now = 0;
+
+	if (pwrap_va == 0) {
+		pwrap_va = ml_io_map(MTK_PWRAP_PHYS, 0x1000);
+	}
+	if (pwrap_va == 0) {
+		redwood_tl("fts: cannot map the PMIC wrapper for VLDO28\n");
+		return 0;
+	}
+	redwood_pwrap_lock();
+	if (!pwrap_read(MT6358_HWCID, &hwcid) ||
+	    !pwrap_read(MT6358_VLDO28_ANA_CON0, &ana_was) ||
+	    !pwrap_read(MT6358_LDO_VLDO28_CON0, &con_was)) {
+		redwood_tl("fts: the PMIC wrapper does not answer (VLDO28 left as it was)\n");
+		redwood_pwrap_unlock();
+		return 0;
+	}
+	/*
+	 * Voltage first, then the switch, as the regulator core orders it: the vendor's
+	 * fts_power_on holds reset low, enables the rail, and only then lets reset go.
+	 */
+	pwrap_write(MT6358_VLDO28_ANA_CON0,
+	    (uint16_t)((ana_was & ~(3u << 8)) | (VLDO28_VOSEL_3000MV << 8)));
+	pwrap_write(MT6358_LDO_VLDO28_CON0, (uint16_t)(con_was | 1u));
+	delay(2000);
+	pwrap_read(MT6358_VLDO28_ANA_CON0, &ana_now);
+	pwrap_read(MT6358_LDO_VLDO28_CON0, &con_now);
+	redwood_pwrap_unlock();
+
+	redwood_tl("fts: PMIC 0x%04x, VLDO28 ana 0x%04x->0x%04x con 0x%04x->0x%04x (%s)\n",
+	    hwcid, ana_was, ana_now, con_was, con_now, (con_now & 1u) ? "on" : "STILL OFF");
+	return (con_now & 1u) != 0;
 }

@@ -71,6 +71,7 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
+extern int redwood_vldo28_enable(void);
 
 #define GPIO_PHYS       0x10005000
 #define GPIO_SIZE       0x1000
@@ -205,38 +206,62 @@ set_pin_mode(unsigned pin, unsigned mode)
  * (focaltech_core.c: spi->mode = SPI_MODE_1). Data changes on the rising edge and is
  * sampled on the falling one, so each bit is: drive MOSI, raise CLK, lower CLK, read MI.
  */
+static inline uint8_t
+fts_bits(uint8_t out)
+{
+	uint8_t in = 0;
+
+	for (int bit = 7; bit >= 0; bit--) {
+		mo_set((out >> bit) & 1);
+		pin_settle();
+
+		clk_set(true);
+		pin_settle();
+
+		clk_set(false);
+		pin_settle();
+
+		if (mi_get()) {
+			in |= (1u << bit);
+		}
+		pin_settle();
+	}
+	return in;
+}
+
+/*
+ * One packet on the wire: the first byte of the buffer, then -- 30 us later, chip select
+ * still low -- the rest *from offset four*. That is what the vendor's fts_spi_transfer
+ * does: it queues one one-byte transfer and then a second starting at tx_buf[4], so bytes
+ * 1..3 of its buffers never reach the chip. The three are padding: the packet the chip
+ * takes is one command byte (0xC0 command, 0x3F data, 0x05 status) followed at once by its
+ * payload, and the reply lands in the same place it was read from -- rx[4] and on. Sending
+ * the padding as well, as this did, puts three zero bytes between the command and its
+ * payload, and every packet the chip sees is then an empty command.
+ */
 static void
 fts_transfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
 {
+	uint8_t in;
+
 	cs_set(false);
 	pin_settle();
 	pin_settle();
 
-	for (uint32_t at = 0; at < len; at++) {
-		uint8_t out = tx ? tx[at] : 0;
-		uint8_t in = 0;
+	if (len == 0) {
+		cs_set(true);
+		return;
+	}
+	in = fts_bits(tx ? tx[0] : 0);
+	if (rx) {
+		rx[0] = in;
+	}
+	delay(30);      /* the vendor's DELAY_AFTER_FIRST_BYTE */
 
-		for (int bit = 7; bit >= 0; bit--) {
-			mo_set((out >> bit) & 1);
-			pin_settle();
-
-			clk_set(true);
-			pin_settle();
-
-			clk_set(false);
-			pin_settle();
-
-			if (mi_get()) {
-				in |= (1u << bit);
-			}
-			pin_settle();
-		}
+	for (uint32_t at = 4; at < len; at++) {
+		in = fts_bits(tx ? tx[at] : 0);
 		if (rx) {
 			rx[at] = in;
-		}
-		if (at == 0) {
-			/* the vendor's fts_spi_transfer: the first byte, then 30 us, then the rest */
-			delay(30);
 		}
 	}
 	cs_set(true);
@@ -839,6 +864,14 @@ fts_thread(__unused void *parameter, __unused wait_result_t result)
 	wr(gpio, GPIO_DOUT1_SET, BANK1_CS);
 	wr(gpio, GPIO_DOUT1_CLR, BANK1_CLK | BANK1_MO);
 	__asm__ volatile ("dsb sy");
+
+	/*
+	 * VLDO28, the rail the panel's device tree names as the chip's supply: an unpowered
+	 * controller answers nothing, and the pins alone cannot tell that apart from a wrong
+	 * protocol. The vendor powers it while reset is held low, so give it a moment here too.
+	 */
+	(void)redwood_vldo28_enable();
+	delay(20000);
 
 	ready = fts_bringup();
 	if (!ready) {

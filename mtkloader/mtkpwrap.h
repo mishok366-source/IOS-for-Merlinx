@@ -71,6 +71,16 @@ static int pwrap_write(uint32_t reg, uint16_t value)
 #define MT6358_LDO_VSRAM_GPU_DBG1 0x1be4
 #define MT6358_LDO_VSRAM_CON3     0x1bf4  /* bits 6..0: VSRAM_GPU's voltage */
 
+/*
+ * The touch controller's rail, VLDO28: the panel's device tree names it as the FocalTech
+ * node's "vtouch-supply" (out/dtbo.img, fragment@64 -> mt_pmic_vldo28_ldo_reg). Selector 3 of
+ * vldo28_voltages[] {0, 2800000, 0, 3000000} in Linux's mt6358-regulator.c is 3.0 V, in bits
+ * 9..8 of the analog register; bit 0 of CON0 switches the rail on.
+ */
+#define MT6358_LDO_VLDO28_CON0    0x1d32
+#define MT6358_VLDO28_ANA_CON0    0x1e3c
+#define VLDO28_VOSEL_3000MV       3u
+
 static uint32_t mt6358_millivolts(uint16_t selector)
 {
 	return 500 + ((selector & 0x7fu) * 625u) / 100u;
