@@ -406,7 +406,7 @@ step_pack_boot() {
 
 	run_step "Building mtkloader.bin" "$LOG_DIR/mtkloader.log" \
 		bash "$ROOT/mtkloader/build.sh" -DXNU_CORES=8 -DXNU_VERBOSE=0 \
-		'-DXNU_EXTRA_ARGS="cpus=8 small_cores_after=0 buttons=2 mtk_cpufreq=3 a75_mhz=2000 a55_mhz=1800 mali=1 mali_mhz=1050 fbscale=2 fbfit=1 fb_filter=0 fb_threads=4 fb_flip=1 fb_beat=0 vblur=0 aks_keys=1 mtkbatt=1 connsys_step=17 connsys_bt=2 touchscreen=3 touch_poll_us=2000 mtkcam_skel=1 mtk_usb=1"' || return 1
+		'-DXNU_EXTRA_ARGS="cpus=8 small_cores_after=0 buttons=2 mtk_cpufreq=3 a75_mhz=2000 a55_mhz=1800 mali=1 mali_mhz=1050 fbscale=2 fbfit=1 fb_filter=0 fb_threads=4 fb_flip=1 fb_beat=0 vblur=0 aks_keys=1 mtkbatt=1 connsys_step=17 connsys_bt=2 touchscreen=4 touch_poll_us=2000 mtkcam_skel=1 mtk_usb=1"' || return 1
 
 	run_step "Creating boot-ios.img" "$LOG_DIR/chainboot.log" \
 		python3 "$ROOT/tools/chainboot.py" "$STOCK_BOOT_CONTAINER" "$ROOT/mtkloader/mtkloader.bin" "$ROOT/boot-ios.img" "$ROOT/payload.bin"

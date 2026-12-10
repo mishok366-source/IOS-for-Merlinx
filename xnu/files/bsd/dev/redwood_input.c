@@ -34,10 +34,117 @@ extern int (*PE_halt_restart)(unsigned int type);
 #define MTK_TOPRGU_SWRST_KEY 0x1209u
 static vm_offset_t toprgu_va;
 
+/*
+ * Power-off is the PMIC's, not the SoC's. The MT6358 keeps its own rails up while bit 0 of
+ * PPCCTL0 (0x0a08 at the PMIC's register base, "power hold") is set, and drops power when
+ * it is cleared -- what Linux's mt6358_power_off does (drivers/mfd/mt6358-core.c). TOPRGU's
+ * software reset only restarts the SoC: the PMIC keeps every rail, the panel's backlight
+ * among them, lit, which is the screen that stays on after a shutdown. So halt clears the
+ * hold, and only falls back to the reset if the PMIC has not cut power a second later.
+ *
+ * The wrapper at 0x1000d000 is the one redwood_mtkbatt.c, redwood_connsys.c and
+ * redwood_mtkcam.c use; redwood_pwrap_lock() keeps them from interleaving with this.
+ */
+extern void redwood_pwrap_lock(void);
+extern void redwood_pwrap_unlock(void);
+extern int redwood_pwrap_try_lock(void);
+
+#define MTK_PWRAP_PHYS      0x1000d000
+#define PWRAP_WACS2_CMD     0xc20
+#define PWRAP_WACS2_RDATA   0xc24
+#define PWRAP_WACS2_VLDCLR  0xc28
+#define PWRAP_FSM(r)        (((r) >> 16) & 7u)
+#define PWRAP_FSM_IDLE      0
+#define PWRAP_FSM_WFVLDCLR  6
+
+#define MT6358_PPCCTL0      0x0a08
+#define MT6358_PWRHOLD      1u
+
+static vm_offset_t pwrap_va;
+
+static bool
+pwrap_wait(uint32_t state)
+{
+	for (unsigned spin = 0; spin < 200000; spin++) {
+		if (PWRAP_FSM(*(volatile uint32_t *)(pwrap_va + PWRAP_WACS2_RDATA)) == state) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+pwrap_read(uint32_t reg, uint16_t *value)
+{
+	if (!pwrap_wait(PWRAP_FSM_IDLE)) {
+		return false;
+	}
+	*(volatile uint32_t *)(pwrap_va + PWRAP_WACS2_CMD) = (reg >> 1) << 16;
+	if (!pwrap_wait(PWRAP_FSM_WFVLDCLR)) {
+		return false;
+	}
+	*value = (uint16_t)*(volatile uint32_t *)(pwrap_va + PWRAP_WACS2_RDATA);
+	*(volatile uint32_t *)(pwrap_va + PWRAP_WACS2_VLDCLR) = 1;
+	return true;
+}
+
+static bool
+pwrap_write(uint32_t reg, uint16_t value)
+{
+	if (!pwrap_wait(PWRAP_FSM_IDLE)) {
+		return false;
+	}
+	*(volatile uint32_t *)(pwrap_va + PWRAP_WACS2_CMD) =
+	    (1u << 31) | ((reg >> 1) << 16) | (value & 0xffff);
+	return pwrap_wait(PWRAP_FSM_IDLE);
+}
+
+/* Clear the power hold. If it takes, the phone is off before this returns. */
+static void
+mt6358_power_off(void)
+{
+	uint16_t hold = 0;
+	bool locked;
+
+	if (pwrap_va == 0) {
+		pwrap_va = ml_io_map(MTK_PWRAP_PHYS, 0x1000);
+	}
+	if (pwrap_va == 0) {
+		return;
+	}
+	/*
+	 * A try, not a wait: this runs on the way down, and the owner of the wrapper may be a
+	 * thread that is not going to run again. A lost race here only costs one fallback reset.
+	 */
+	locked = redwood_pwrap_try_lock() != 0;
+	if (pwrap_read(MT6358_PPCCTL0, &hold)) {
+		pwrap_write(MT6358_PPCCTL0, (uint16_t)(hold & ~MT6358_PWRHOLD));
+	} else {
+		pwrap_write(MT6358_PPCCTL0, 0);
+	}
+	if (locked) {
+		redwood_pwrap_unlock();
+	}
+	__asm__ volatile("dsb sy");
+}
+
 static int
 mtk_halt_restart(unsigned int type)
 {
-	if ((type == 0 /* kPEHaltCPU */ || type == 1 /* kPERestartCPU */ || type == 5 /* kPEPanicRestartCPU */) && toprgu_va != 0) {
+	bool known = type == 0 /* kPEHaltCPU */ || type == 1 /* kPERestartCPU */ ||
+	    type == 5 /* kPEPanicRestartCPU */;
+
+	if (!known) {
+		return -1;
+	}
+	if (type == 0) {
+		mt6358_power_off();
+		/* The PMIC cuts within milliseconds; give it a second before resetting instead. */
+		for (unsigned i = 0; i < 1000; i++) {
+			delay(1000);
+		}
+	}
+	if (toprgu_va != 0) {
 		*(volatile uint32_t *)(toprgu_va + MTK_TOPRGU_SWRST) = MTK_TOPRGU_SWRST_KEY;
 		__asm__ volatile("dsb sy; isb" ::: "memory");
 		for (;;) {
@@ -276,4 +383,10 @@ void
 redwood_pwrap_unlock(void)
 {
 	lck_mtx_unlock(&redwood_pwrap_mtx);
+}
+
+int
+redwood_pwrap_try_lock(void)
+{
+	return lck_mtx_try_lock(&redwood_pwrap_mtx);
 }

@@ -5,10 +5,25 @@
  *
  * On this phone the touch controller answers to the device tree node the vendor wrote
  * for a Novatek part (spi0@1100a000/novatek@0, whose compatible list also says
- * "focaltech,fts"), and the chip fitted is a FocalTech FT8719: the Linux driver of the
- * phone (FT8719P, "Focaltech V3.1 20190807") reports IC 0x8719 on it, and the panel's
- * command line says LCM_name=ft8719_fhdp_dsi_vdo_xinli_lcm_drv. So the Novatek driver
- * (redwood_nvt.c, touchscreen=3) can never work here; this one speaks FocalTech's SPI.
+ * "focaltech,fts"), and the chip fitted is a FocalTech FT8719: the recovery kernel's
+ * FTS driver probes it as "IC 0x8719", and the panel's command line says
+ * LCM_name=ft8719_fhdp_dsi_vdo_xinli_lcm_drv.
+ *
+ * The chip has no application of its own to run after a reset: it comes up in its ROM
+ * (the vendor calls it "boot mode") and waits for the application image to be written
+ * into its PRAM. The Android driver therefore downloads focaltech_ts_fw_xinli.bin on
+ * every boot (FTS_AUTO_UPGRADE_EN in focaltech_flash.c) -- the recovery kernel's log
+ * shows it: "enter into boot environment", 61,732 bytes written, ECC checked, "pram
+ * start". Without that download the chip never scans, and it never reports a touch.
+ *
+ * So this driver does the same before it reads reports: reset, enter boot (0x55 / 0xAA),
+ * read the boot ID (0x90), write the application to PRAM (0xAE packets), check ECC
+ * (0xCC/0xCE/0xCD), start it (0x08), then switch to the application's command framing.
+ * The two modes differ in two places, both from focaltech_spi.c:
+ *   - the busy status byte: bit 0 set and bit 7 clear when the application runs (0x01),
+ *     both clear while the ROM is in charge (0x00);
+ *   - command packets: in application mode a command carries the data length in two
+ *     trailing bytes, in boot mode it does not (the flash commands carry their own).
  *
  * Hardware configuration (from merlin.dts & pinctrl-mtk-mt6768.h):
  *   SPI controller: SPI0 at 0x1100a000 (the pins are driven by hand, as in redwood_nvt.c)
@@ -22,14 +37,13 @@
  *   Resolution: 1080 x 2340
  *   Max touches: 10
  *
- * The protocol is the application mode one of the vendor's FT8719P driver
- * (focaltech_spi.c, focaltech_core.c, focaltech_common.h): SPI mode 1, chip select low
- * for a whole packet, a pause of 30 us after the packet's first byte and of 150 us after
- * the packet with chip select high.
+ * The SPI wire protocol is the vendor's (focaltech_spi.c): mode 1, chip select low for
+ * a whole packet, a pause of 30 us after the packet's first byte and of 150 us after
+ * the packet with chip select high. The vendor's controller runs at 6 MHz; hand-driven
+ * it is slower, which the chip accepts.
  *
  *   status query:  TX 05 00 00 00 00                     RX ...... SS
- *                  (SS: bit 0 set and bit 7 clear = firmware running and bus idle)
- *   command:       TX C0 00 00 00 CC CMD... LENH LENL     (CC = control | command length)
+ *   command:       TX C0 00 00 00 CC CMD... [LENH LENL]  (CC = control | command length)
  *   write data:    TX 3F 00 00 00 DATA...
  *   read data:     TX 3F 00 00 00 00...                   RX .... DATA... CRC16
  *                  (CRC-16/KERMIT, little endian, over the data only; read control is
@@ -42,11 +56,8 @@
  * An idle panel answers 0x90, count 0 (and a stale "up" record for the last finger), and
  * some firmware answers all 0xff while idle; both mean "no finger down".
  *
- * The chip keeps its application firmware in its own flash (the recovery kernel reports
- * "tp is in fw mode", IC 0x8719), so nothing is downloaded here: a reset restarts it in
- * application mode, and it scans and reports on its own. It does answer register reads
- * only while awake (a sleeping chip, after the screen was blanked, returns bad CRCs), so
- * the reset at the start is what makes the initial probe work.
+ * The application image is redwood_fts_fw.h, generated from the phone's own
+ * focaltech_ts_fw_xinli.bin (the first 61,732 bytes, the length its header names).
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -55,6 +66,8 @@
 #include <pexpert/pexpert.h>
 #include <sys/redwood_input.h>
 #include <sys/systm.h>
+
+#include "redwood_fts_fw.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
@@ -79,6 +92,26 @@ extern void redwood_tl(const char *format, ...) __printflike(1, 2);
 #define GESTURE_BYTES   28
 #define REPORT_BYTES    (TOUCH_BYTES + GESTURE_BYTES)
 #define MAX_PACKET      (4 + REPORT_BYTES + 2)
+
+/* The vendor's flash protocol: focaltech_flash.c and focaltech_flash.h. */
+#define FTS_BOOT_ID_H       0x87
+#define FTS_BOOT_ID_L       0x19
+#define FTS_CMD_START1      0x55
+#define FTS_CMD_START2      0xAA
+#define FTS_CMD_READ_ID     0x90
+#define FTS_ROMBOOT_WRITE   0xAE            /* 0xAE addr[3] len[2] + data */
+#define FTS_ROMBOOT_ECC     0xCC            /* 0xCC addr[3] len[3] */
+#define FTS_ROMBOOT_ECC_FIN 0xCE            /* poll one byte until 0x00 */
+#define FTS_ROMBOOT_ECC_GET 0xCD            /* two bytes, big endian */
+#define FTS_ROMBOOT_APP     0x08            /* remap PRAM and run it */
+#define FTS_FLASH_PACKET    (32 * 1024 - 16) /* the vendor's fast-download packet */
+#define FTS_SLOW_PACKET     (4 * 1024 - 4)   /* without fast download */
+
+#define FTS_REG_CHIP_ID     0xA3
+#define FTS_REG_CHIP_ID2    0x9F
+#define FTS_REG_POWER_MODE  0xA5
+#define FTS_REG_FW_VER      0xA6
+#define FTS_REG_WORKMODE    0x00
 
 static vm_offset_t gpio;
 static vm_offset_t iocfg;
@@ -226,35 +259,60 @@ fts_crc16(const uint8_t *data, uint32_t len)
 	return crc;
 }
 
-/* The bus is idle when the status byte has bit 0 set and bit 7 clear. */
+static uint16_t
+fts_ecc16(const uint8_t *data, uint32_t len)
+{
+	uint16_t ecc = 0;
+
+	for (uint32_t i = 0; i + 1 < len; i += 2) {
+		ecc ^= ((uint16_t)data[i] << 8) | data[i + 1];
+		for (unsigned bit = 0; bit < 16; bit++) {
+			ecc = (ecc & 1) ? (uint16_t)((ecc >> 1) ^ 0x8408) : (uint16_t)(ecc >> 1);
+		}
+	}
+	return ecc;
+}
+
+/*
+ * The chip is in its ROM until the application is started: the two modes answer the
+ * status query differently. In application mode the byte is 0x01 (bit 0 set, bit 7
+ * clear), in boot mode 0x00 (both clear), as focaltech_spi.c's fts_wait_idle says.
+ */
+static bool fts_boot_mode = true;
+
 static bool
 fts_wait_idle(unsigned tries)
 {
 	uint8_t tx[5] = { 0x05, 0, 0, 0, 0 };
 	uint8_t rx[5];
+	uint8_t want = fts_boot_mode ? 0x00 : 0x01;
 	int status = -1;
 
 	for (unsigned i = 0; i < tries; i++) {
 		memset(rx, 0, sizeof(rx));
 		fts_transfer(tx, rx, sizeof(tx));
 		status = rx[4];
-		if ((status & 0x81) == 0x01) {
+		if ((status & 0x81) == want) {
 			return true;
 		}
 		delay(100);
 	}
 
 	if (status >= 0 && status != 0xff) {
-		redwood_tl("fts: bus not idle (status 0x%02x)\n", status);
+		redwood_tl("fts: bus not idle (status 0x%02x, %s mode)\n",
+		    status, fts_boot_mode ? "boot" : "application");
 	}
 	return false;
 }
 
 static void
-fts_command(uint8_t control, const uint8_t *cmd, uint32_t len)
+fts_send_cmd(uint8_t control, const uint8_t *cmd, uint32_t len)
 {
-	uint8_t tx[4 + 1 + 8];
+	uint8_t tx[4 + 1 + 16];
 
+	if (len > sizeof(tx) - 5) {
+		return;
+	}
 	memset(tx, 0, sizeof(tx));
 	tx[0] = 0xC0;
 	tx[4] = control | (len & 0x0F);
@@ -262,25 +320,33 @@ fts_command(uint8_t control, const uint8_t *cmd, uint32_t len)
 	fts_transfer(tx, NULL, 5 + len);
 }
 
+/*
+ * A command read. In application mode the command must carry the length of the data it
+ * asks for, in two bytes after the command itself; in boot mode it must not.
+ */
 static bool
-fts_read_regs(uint8_t reg, uint8_t *out, uint32_t len)
+fts_read_cmd(const uint8_t *cmd, uint32_t cmdlen, uint8_t *out, uint32_t len)
 {
-	uint8_t cmd[3];
+	uint8_t c[16];
 	uint8_t tx[MAX_PACKET];
 	uint8_t rx[MAX_PACKET];
+	uint32_t clen;
 
-	if (len == 0 || len > REPORT_BYTES) {
+	if (len == 0 || len > REPORT_BYTES || cmdlen > 13) {
 		return false;
 	}
-	cmd[0] = reg;
-	cmd[1] = (len >> 8) & 0xFF;
-	cmd[2] = len & 0xFF;
+	memcpy(c, cmd, cmdlen);
+	clen = cmdlen;
+	if (!fts_boot_mode) {
+		c[clen++] = (len >> 8) & 0xFF;
+		c[clen++] = len & 0xFF;
+	}
 
 	for (unsigned attempt = 0; attempt < 3; attempt++) {
 		if (!fts_wait_idle(100)) {
 			continue;
 		}
-		fts_command(0xA0, cmd, sizeof(cmd));
+		fts_send_cmd(0xA0, c, clen);
 		if (!fts_wait_idle(100)) {
 			continue;
 		}
@@ -299,28 +365,61 @@ fts_read_regs(uint8_t reg, uint8_t *out, uint32_t len)
 	return false;
 }
 
+/*
+ * A command write, with or without data. In application mode a command that carries
+ * data has the data's length in two bytes after the command; the boot protocol's flash
+ * commands carry the length themselves and must not get it twice. A command without
+ * data (0x55, 0x08) has no length bytes in either mode.
+ */
+static uint8_t fts_txbuf[4 + FTS_FLASH_PACKET];
+
+static bool
+fts_write_cmd(const uint8_t *cmd, uint32_t cmdlen, const uint8_t *data, uint32_t datalen)
+{
+	uint8_t c[16];
+	uint32_t clen;
+
+	if (cmdlen > 13 || datalen > sizeof(fts_txbuf) - 4) {
+		return false;
+	}
+	memcpy(c, cmd, cmdlen);
+	clen = cmdlen;
+	if (!fts_boot_mode && data && datalen) {
+		c[clen++] = (datalen >> 8) & 0xFF;
+		c[clen++] = datalen & 0xFF;
+	}
+
+	if (!fts_wait_idle(100)) {
+		return false;
+	}
+	fts_send_cmd(0x00, c, clen);
+
+	if (data && datalen) {
+		if (!fts_wait_idle(100)) {
+			return false;
+		}
+		memset(fts_txbuf, 0, 4);
+		fts_txbuf[0] = 0x3F;
+		memcpy(&fts_txbuf[4], data, datalen);
+		fts_transfer(fts_txbuf, NULL, 4 + datalen);
+	}
+	return true;
+}
+
 static bool
 fts_read_reg(uint8_t reg, uint8_t *value)
 {
-	return fts_read_regs(reg, value, 1);
+	uint8_t cmd = reg;
+
+	return fts_read_cmd(&cmd, 1, value, 1);
 }
 
 static bool
 fts_write_reg(uint8_t reg, uint8_t value)
 {
-	uint8_t cmd[3] = { reg, 0x00, 0x01 };
-	uint8_t tx[5] = { 0x3F, 0, 0, 0, 0 };
+	uint8_t cmd = reg;
 
-	if (!fts_wait_idle(100)) {
-		return false;
-	}
-	fts_command(0x00, cmd, sizeof(cmd));
-	if (!fts_wait_idle(100)) {
-		return false;
-	}
-	tx[4] = value;
-	fts_transfer(tx, NULL, sizeof(tx));
-	return true;
+	return fts_write_cmd(&cmd, 1, &value, 1);
 }
 
 /* A bare data packet is the panel's current report; no command and no status wait. */
@@ -469,50 +568,229 @@ fts_frame(const uint8_t *report, uint32_t log)
 	}
 }
 
+/*
+ * The vendor's reset (focaltech_core.c, fts_reset_proc): the line low for a
+ * millisecond, then high. The caller leaves the chip the time its mode needs.
+ */
 static void
-fts_reset(void)
+fts_hw_reset(void)
 {
 	rst_set(false);
-	delay(20000);
+	delay(1000);
 	rst_set(true);
-	delay(200000);
+}
+
+/*
+ * After a reset the chip is in its ROM. The vendor enters it with 0x55 (some paths add
+ * 0xAA), waits, then reads the boot ID with command 0x90. Try both start forms and a
+ * few times: the ROM can be slow to answer right after power-up.
+ */
+static bool
+fts_enter_boot(void)
+{
+	for (unsigned i = 0; i < 10; i++) {
+		uint8_t start[2] = { FTS_CMD_START1, FTS_CMD_START2 };
+		uint8_t cmd = FTS_CMD_READ_ID;
+		uint8_t id[2] = { 0, 0 };
+		unsigned n = (i & 1) ? 2 : 1;
+
+		fts_hw_reset();
+		delay(12000);
+		if (!fts_write_cmd(start, n, NULL, 0)) {
+			continue;
+		}
+		delay(n == 2 ? 12000 : 8000);
+		if (!fts_read_cmd(&cmd, 1, id, 2)) {
+			continue;
+		}
+		if (id[0] == FTS_BOOT_ID_H && id[1] == FTS_BOOT_ID_L) {
+			redwood_tl("fts: boot ID 0x%02x%02x after reset\n", id[0], id[1]);
+			return true;
+		}
+		redwood_tl("fts: boot ID 0x%02x%02x is not 0x%02x%02x\n",
+		    id[0], id[1], FTS_BOOT_ID_H, FTS_BOOT_ID_L);
+	}
+	return false;
+}
+
+/*
+ * The 0x8719's setting in focaltech_flash.c has fd_check=1: with the ROM answering the
+ * fast-download probe (register 0xDB >= 0x18 and 0xF2 returning 0x55), a packet is
+ * 32,752 bytes; without it, 4,092 bytes with a 3 ms pause between packets.
+ */
+static bool
+fts_fast_download(void)
+{
+	uint8_t db = 0, f2[2] = { 0, 0 };
+	uint8_t cmd[6] = { 0xF2, 0x00, 0x78, 0x0A, 0x00, 0x02 };
+
+	if (!fts_read_reg(0xDB, &db)) {
+		return false;
+	}
+	if (!fts_read_cmd(cmd, sizeof(cmd), f2, sizeof(f2))) {
+		return false;
+	}
+	redwood_tl("fts: fast-download probe 0xdb=0x%02x 0xf2=0x%02x\n", db, f2[0]);
+	return db >= 0x18 && f2[0] == 0x55;
+}
+
+/*
+ * The application image's length is in its own header at 0x100: two bytes and their
+ * complement. The vendor writes exactly that many bytes from the image's start to PRAM
+ * address 0, in 0xAE packets -- address and length big-endian, then the data.
+ */
+static bool
+fts_pram_write(void)
+{
+	uint16_t len = ((uint16_t)fts_fw_app[0x100] << 8) | fts_fw_app[0x101];
+	uint16_t len_n = ((uint16_t)fts_fw_app[0x102] << 8) | fts_fw_app[0x103];
+	uint32_t packet = fts_fast_download() ? FTS_FLASH_PACKET : FTS_SLOW_PACKET;
+	bool fast = packet == FTS_FLASH_PACKET;
+	uint32_t at = 0;
+
+	if ((uint16_t)(len + len_n) != 0xFFFF || len != FTS_FW_APP_LEN) {
+		redwood_tl("fts: firmware header says %u/0x%04x, expected %u\n",
+		    len, len_n, FTS_FW_APP_LEN);
+		return false;
+	}
+
+	redwood_tl("fts: writing %u bytes to PRAM, %u-byte packets%s\n",
+	    len, packet, fast ? " (fast download)" : "");
+
+	while (at < len) {
+		uint32_t n = len - at;
+		uint8_t cmd[6];
+
+		if (n > packet) {
+			n = packet;
+		}
+		cmd[0] = FTS_ROMBOOT_WRITE;
+		cmd[1] = (at >> 16) & 0xFF;
+		cmd[2] = (at >> 8) & 0xFF;
+		cmd[3] = at & 0xFF;
+		cmd[4] = (n >> 8) & 0xFF;
+		cmd[5] = n & 0xFF;
+
+		if (!fts_write_cmd(cmd, sizeof(cmd), &fts_fw_app[at], n)) {
+			redwood_tl("fts: PRAM write failed at %u of %u\n", at, len);
+			return false;
+		}
+		if (!fast) {
+			delay(3000);
+		}
+		at += n;
+	}
+	return true;
+}
+
+/*
+ * The chip's ROM computes the same 16-bit ECC over the bytes it has received, and the
+ * driver compares it with its own: 0xCC sets the range, 0xCE is polled until it reads
+ * 0x00, 0xCD returns the ROM's value (two bytes, big endian).
+ */
+static bool
+fts_ecc_check(void)
+{
+	uint32_t len = FTS_FW_APP_LEN;
+	uint8_t cmd[7] = {
+		FTS_ROMBOOT_ECC,
+		0, 0, 0,
+		(len >> 16) & 0xFF, (len >> 8) & 0xFF, len & 0xFF,
+	};
+	uint8_t finish = FTS_ROMBOOT_ECC_FIN;
+	uint8_t get = FTS_ROMBOOT_ECC_GET;
+	uint8_t value = 0xFF;
+	uint8_t got[2] = { 0, 0 };
+	uint16_t tp, host;
+
+	if (!fts_write_cmd(cmd, sizeof(cmd), NULL, 0)) {
+		redwood_tl("fts: ECC start command failed\n");
+		return false;
+	}
+	delay(2000);
+
+	for (unsigned i = 0; i < 200; i++) {
+		if (fts_read_cmd(&finish, 1, &value, 1) && value == 0x00) {
+			break;
+		}
+		delay(1000);
+	}
+	if (value != 0x00) {
+		redwood_tl("fts: ECC did not finish (0x%02x)\n", value);
+		return false;
+	}
+
+	if (!fts_read_cmd(&get, 1, got, 2)) {
+		redwood_tl("fts: ECC read failed\n");
+		return false;
+	}
+	tp = ((uint16_t)got[0] << 8) | got[1];
+	host = fts_ecc16(fts_fw_app, len);
+	redwood_tl("fts: ECC in chip 0x%04x, in host 0x%04x\n", tp, host);
+	return tp == host;
 }
 
 static bool
-fts_probe(void)
+fts_start_app(void)
 {
-	uint8_t idh = 0, idl = 0, version = 0, power = 0, work = 0;
+	uint8_t cmd = FTS_ROMBOOT_APP;
 
-	for (unsigned attempt = 0; attempt < 15; attempt++) {
-		if (!fts_read_reg(0xA3, &idh) || !fts_read_reg(0x9F, &idl)) {
-			delay(100000);
+	if (!fts_write_cmd(&cmd, 1, NULL, 0)) {
+		redwood_tl("fts: start-application command failed\n");
+		return false;
+	}
+	fts_boot_mode = false;
+	return true;
+}
+
+/* The application needs a moment to start scanning and answer in its own framing. */
+static bool
+fts_wait_app(void)
+{
+	uint8_t idh = 0, idl = 0;
+
+	for (unsigned i = 0; i < 100; i++) {
+		if (fts_read_reg(FTS_REG_CHIP_ID, &idh) &&
+		    fts_read_reg(FTS_REG_CHIP_ID2, &idl) &&
+		    idh == FTS_BOOT_ID_H && idl == FTS_BOOT_ID_L) {
+			return true;
+		}
+		delay(10000);
+	}
+	return false;
+}
+
+/*
+ * Reset, enter the ROM, load the application, start it -- the whole of what the Android
+ * driver's automatic firmware upgrade does on every boot. Retried three times, as the
+ * vendor's fts_fw_download does; a wrong ECC or a lost boot ID is worth another reset.
+ */
+static bool
+fts_bringup(void)
+{
+	for (unsigned attempt = 0; attempt < 3; attempt++) {
+		fts_boot_mode = true;
+		if (!fts_enter_boot()) {
 			continue;
 		}
-		if ((idh != 0x87) || (idl != 0x19)) {
-			redwood_tl("fts: chip id 0x%02x%02x is not an FT8719 (0x8719)\n", idh, idl);
-			delay(100000);
+		if (!fts_pram_write()) {
+			redwood_tl("fts: firmware download attempt %u failed\n", attempt + 1);
 			continue;
 		}
-		fts_read_reg(0xA6, &version);
-		/* 0x03 is the chip's sleep value (FTS_REG_POWER_MODE_SLEEP); a reset should clear it. */
-		if (fts_read_reg(0xA5, &power) && power == 0x03) {
-			printf("fts: power mode 0x03 (asleep), asking for active\n");
-			fts_write_reg(0xA5, 0x00);
-			power = 0x00;
+		if (!fts_ecc_check()) {
+			redwood_tl("fts: firmware check attempt %u failed\n", attempt + 1);
+			continue;
 		}
-		if (fts_read_reg(0x00, &work) && (work & 0x70) != 0) {
-			printf("fts: work mode 0x%02x, asking for normal (0x00)\n", work);
-			fts_write_reg(0x00, 0x00);
-			work = 0x00;
+		if (!fts_start_app()) {
+			continue;
 		}
-		printf("fts: FocalTech FT8719 on SPI0, IC 0x%02x%02x, firmware 0x%02x, power 0x%02x, work 0x%02x\n",
-		    idh, idl, version, power, work);
-		redwood_tl("fts: FT8719 ready, IC 0x%02x%02x firmware 0x%02x power 0x%02x work 0x%02x\n",
-		    idh, idl, version, power, work);
+		if (!fts_wait_app()) {
+			redwood_tl("fts: application did not answer on attempt %u\n", attempt + 1);
+			continue;
+		}
+		redwood_tl("fts: application running after reset (attempt %u)\n", attempt + 1);
 		return true;
 	}
-
-	redwood_tl("fts: no FT8719 application ID after reset (last 0x%02x%02x)\n", idh, idl);
 	return false;
 }
 
@@ -521,7 +799,7 @@ fts_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_us = 4000, log = 0;
 	uint8_t report[REPORT_BYTES];
-	uint32_t bad = 0, resets = 0;
+	uint32_t bad = 0, recoveries = 0;
 	unsigned irq_logged = 0;
 	bool ready = false;
 
@@ -562,13 +840,26 @@ fts_thread(__unused void *parameter, __unused wait_result_t result)
 	wr(gpio, GPIO_DOUT1_CLR, BANK1_CLK | BANK1_MO);
 	__asm__ volatile ("dsb sy");
 
-	fts_reset();
-	ready = fts_probe();
+	ready = fts_bringup();
+	if (!ready) {
+		redwood_tl("fts: bring-up failed, still trying\n");
+	}
 
 	printf("fts: FocalTech FT8719 thread running (poll %u us, IRQ initial %u)\n", poll_us, irq_get());
 
 	for (uint32_t tick = 1;; tick++) {
 		bool any_down = false, assert = !irq_get();
+
+		if (!ready) {
+			if (tick % 500 == 0) {
+				ready = fts_bringup();
+				if (ready) {
+					printf("fts: bring-up succeeded on a later try\n");
+				}
+			}
+			delay(poll_us);
+			continue;
+		}
 
 		for (unsigned id = 0; id < MAX_FINGERS; id++) {
 			if (down[id]) {
@@ -592,24 +883,28 @@ fts_thread(__unused void *parameter, __unused wait_result_t result)
 			fts_frame(report, log);
 
 			/*
-			 * A sleeping chip (the screen was blanked in Android) answers with bad
-			 * CRCs. A reset brings it back; never interrupt a finger that is down.
+			 * A reset (ESD, or the screen blanked in a way the chip mirrors) puts
+			 * the chip back into its ROM, where it needs the application again. A
+			 * finger that is down is never interrupted by that.
 			 */
-		} else if (++bad >= 25 && !any_down && resets < 8) {
-			printf("fts: %u bad reads, resetting the controller\n", bad);
-			redwood_tl("fts: %u bad reads (last %02x %02x %02x %02x %02x %02x %02x %02x), resetting\n",
+		} else if (++bad >= 25 && !any_down && recoveries < 8) {
+			printf("fts: %u bad reads, resetting and reloading the controller\n", bad);
+			redwood_tl("fts: %u bad reads (last %02x %02x %02x %02x %02x %02x %02x %02x), "
+			    "resetting and reloading\n",
 			    bad, last_rx[0], last_rx[1], last_rx[2], last_rx[3],
 			    last_rx[4], last_rx[5], last_rx[6], last_rx[7]);
 			fts_release_all();
-			fts_reset();
-			ready = fts_probe();
-			resets++;
+			ready = fts_bringup();
+			recoveries++;
 			bad = 0;
+			if (!ready) {
+				redwood_tl("fts: reload failed; will try again\n");
+			}
 		}
 
 		if (tick % 5000 == 0 && log) {
-			printf("fts: tick %u, ready %u, IRQ %u, events %u, resets %u\n",
-			    tick, ready, irq_get(), touch_events, resets);
+			printf("fts: tick %u, ready %u, IRQ %u, events %u, recoveries %u\n",
+			    tick, ready, irq_get(), touch_events, recoveries);
 		}
 
 		delay(poll_us);
